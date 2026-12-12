@@ -32,12 +32,17 @@ st.session_state.setdefault("lang", "ru")
 
 # Подписи виджетов зависят от языка, а Streamlit считает виджет с новой подписью новым и сбрасывает его значение.
 # Поэтому при смене языка возвращаем всё, что пользователь успел выбрать, и переносим правки таблиц в «основу».
-KEEP_KEYS = ("view", "wi_client", "wi_client_days", "wi_topn", "wi_collect", "wi_collect_days", "wi_pay", "wi_pay_days",
+KEEP_KEYS = ("page", "view", "wi_client", "wi_client_days", "wi_topn", "wi_collect", "wi_collect_days", "wi_pay", "wi_pay_days",
              "wi_cut", "reserve", "rem_tone", "rem_lang")
 _prev_lang = st.session_state.get("_lang_prev")
-if _prev_lang not in (None, st.session_state["lang"]):
-    for _k, _v in (st.session_state.get("_kept") or {}).items():
+_lang_changed = _prev_lang not in (None, st.session_state["lang"])
+# Виджеты раздела, которого не было на экране в прошлый запуск, Streamlit забывает — возвращаем их значения
+PAGE_OF = {"view": "over", "rem_tone": "debt", "rem_lang": "debt", **{k: "what" for k in KEEP_KEYS if k.startswith("wi_")}}
+_last_page = st.session_state.get("_last_page")
+for _k, _v in (st.session_state.get("_kept") or {}).items():
+    if _lang_changed or (PAGE_OF.get(_k) is not None and PAGE_OF[_k] != _last_page):
         st.session_state[_k] = _v
+if _lang_changed:
     if st.session_state.get("edited"):
         st.session_state["tables"] = {k: v.copy(deep=True) for k, v in st.session_state["edited"].items()}
         st.session_state["ed_gen"] = st.session_state.get("ed_gen", 0) + 1
@@ -70,9 +75,16 @@ def whatif_defaults(data: dict) -> dict:
     }
 
 
+def _sync_kept() -> None:
+    """Запоминаем текущие значения настроек (их вернёт начало скрипта, если раздел с виджетами был закрыт)."""
+    ss = st.session_state
+    ss["_kept"] = {**(ss.get("_kept") or {}), **{k: ss[k] for k in KEEP_KEYS if k in ss}}
+
+
 def reset_whatif() -> None:
     if st.session_state.get("data") is not None:
         st.session_state.update(whatif_defaults(st.session_state["data"]))
+        _sync_kept()
 
 
 def sanitize_whatif(data: dict) -> None:
@@ -87,6 +99,7 @@ def sanitize_whatif(data: dict) -> None:
         ss[W_PAY] = defaults[W_PAY]
     for key in (W_CLIENT_DAYS, W_PAY_DAYS, W_CUT, W_COLLECT_DAYS):
         ss.setdefault(key, defaults[key])
+    _sync_kept()
 
 
 def set_data(data: dict, demo: bool = False) -> None:
@@ -95,12 +108,14 @@ def set_data(data: dict, demo: bool = False) -> None:
     # демо — свой запас; для чужого файла предлагаем запас по его расходам (можно поменять слева)
     st.session_state["reserve"] = int(config.DEFAULT_MIN_CASH_RESERVE if demo else finance.suggest_reserve(data))
     st.session_state["view"] = "realistic"
-    reset_whatif()
+    reset_whatif()                                    # заодно запоминает «view», «reserve» и настройки сценариев
     for k in AI_KEYS + CACHE_KEYS:
         st.session_state.pop(k, None)
 
 
 def _install_tables(tables: dict) -> None:
+    tables = datastore.copy_tables(tables)
+    tables["invoices"] = datastore.sort_invoices(tables["invoices"])       # счета подряд по клиентам
     st.session_state.update(tables=datastore.copy_tables(tables), orig_tables=datastore.copy_tables(tables),
                             tables_sig=None, edited=None, edit_err=None, ed_gen=st.session_state.get("ed_gen", 0) + 1)
 
@@ -165,17 +180,6 @@ def load_demo_file() -> Optional[str]:
         return T("Не получилось подготовить демо-данные. Попробуйте ещё раз.")
 
 
-def on_generate() -> None:
-    try:
-        data_gen.generate(verbose=False)
-    except Exception:
-        _notice("error", T("Не получилось создать демо-данные. Закройте файл Excel, если он открыт, и повторите."))
-        return
-    err = load_demo_file()
-    st.session_state["upload_err"] = None
-    _notice("error", err) if err else _notice("ok", T("Демо-данные обновлены."))
-
-
 def on_reset_demo() -> None:
     err = load_demo_file()
     st.session_state["upload_k"] = st.session_state.get("upload_k", 0) + 1   # очищаем окно загрузки
@@ -188,16 +192,89 @@ def on_pick_disk_file() -> None:
     if pick:
         err = load_source(path=str(config.DATA_DIR / pick))
         st.session_state["upload_err"] = None
+        st.session_state["upload_k"] = st.session_state.get("upload_k", 0) + 1      # окно загрузки очищаем: файл теперь из списка
         _notice("error", err) if err else _notice("ok", T("Файл открыт: {name}", name=pick))
-        st.session_state["disk_pick"] = ""
+        st.session_state["disk_pick"] = None
 
 
-def on_open_path() -> None:
-    raw = (st.session_state.get("disk_path") or "").strip().strip('"')
-    if raw:
-        err = load_source(path=raw)
-        st.session_state["upload_err"] = None
-        _notice("error", err) if err else _notice("ok", T("Файл открыт: {name}", name=os.path.basename(raw)))
+def _commit_tables(new: dict, ok_msg: str) -> None:
+    """Добавление или удаление строк кнопками: пересчитываем данные и перерисовываем таблицы."""
+    ss = st.session_state
+    new = datastore.copy_tables(new)
+    new["invoices"] = datastore.sort_invoices(new["invoices"])
+    data, err = datastore.build_data(new)
+    if err:
+        ss["data_msg"] = ("error", T("Не получилось: {err}", err=err))
+        return
+    ss.update(tables=new, edited=None, tables_sig=None, edit_err=None, ed_gen=ss.get("ed_gen", 0) + 1, data=data)
+    for k in CACHE_KEYS:
+        ss.pop(k, None)
+    sanitize_whatif(data)
+    ss["data_msg"] = ("ok", ok_msg)
+
+
+def _current_tables() -> dict:
+    return datastore.copy_tables(st.session_state.get("edited") or st.session_state["tables"])
+
+
+NEW_CLIENT = "__new__"
+
+
+def on_add_invoice() -> None:
+    ss = st.session_state
+    name = (ss.get("add_client_new") or "").strip() if ss.get("add_client") == NEW_CLIENT else str(ss.get("add_client") or "").strip()
+    amount, days, ship = ss.get("add_sum"), ss.get("add_days"), ss.get("add_date")
+    if not name or not amount or amount <= 0 or ship is None:
+        ss["data_msg"] = ("error", T("Укажите клиента, дату отгрузки и сумму больше нуля."))
+        return
+    paid = pd.Timestamp(ss["add_paid_date"]) if ss.get("add_paid") and ss.get("add_paid_date") else pd.NaT
+    tables = _current_tables()
+    inv = tables["invoices"]
+    nums = pd.to_numeric(inv["Номер"].astype(str).str.extract(r"(\d+)\s*$")[0], errors="coerce") if "Номер" in inv.columns else pd.Series(dtype=float)
+    prefix = str(inv["Номер"].dropna().astype(str).iloc[0]).rstrip("0123456789") if "Номер" in inv.columns and inv["Номер"].notna().any() else "INV-"
+    row = {"Номер": f"{prefix}{int(nums.max() if nums.notna().any() else len(inv)) + 1:04d}", "Клиент": name,
+           "Дата отгрузки": pd.Timestamp(ship), "Сумма": float(amount), "Отсрочка, дней": int(days or 0), "Дата оплаты": paid}
+    tables["invoices"] = pd.concat([inv, pd.DataFrame([row])], ignore_index=True)
+    _commit_tables(tables, T("Счёт добавлен: {name}", name=name))
+    if ss.get("data_msg", ("",))[0] == "ok":
+        ss["add_client_new"], ss["add_sum"] = "", None
+
+
+def on_add_expense() -> None:
+    ss = st.session_state
+    amount, day = ss.get("add_exp_sum"), ss.get("add_exp_date")
+    if not amount or amount <= 0 or day is None:
+        ss["data_msg"] = ("error", T("Укажите дату и сумму больше нуля."))
+        return
+    tables = _current_tables()
+    row = {"Дата": pd.Timestamp(day), "Категория": ss.get("add_exp_cat"), "Контрагент": (ss.get("add_exp_who") or "").strip(),
+           "Описание": (ss.get("add_exp_what") or "").strip(), "Сумма": float(amount)}
+    tables["expenses"] = pd.concat([tables["expenses"], pd.DataFrame([row])], ignore_index=True)
+    _commit_tables(tables, T("Платёж добавлен."))
+    if ss.get("data_msg", ("",))[0] == "ok":
+        ss["add_exp_sum"] = None
+
+
+def on_delete_client() -> None:
+    name = st.session_state.get("del_client")
+    if not name:
+        return
+    tables = _current_tables()
+    inv = tables["invoices"]
+    n = int((inv["Клиент"].astype(str) == name).sum())
+    tables["invoices"] = inv[inv["Клиент"].astype(str) != name].reset_index(drop=True)
+    _commit_tables(tables, T("Удалены все счета клиента «{name}»: {n} шт.", name=name, n=n))
+    st.session_state["del_client"] = None
+
+
+def on_delete_marked(sheet: str) -> None:
+    mask = (st.session_state.get("_marks") or {}).get(sheet)
+    tables = _current_tables()
+    if mask is None or len(mask) != len(tables[sheet]) or not any(mask):
+        return
+    n = int(sum(mask))
+    tables[sheet] = tables[sheet][[not m for m in mask]].reset_index(drop=True)
+    _commit_tables(tables, T("Удалено строк: {n}.", n=n))
 
 
 def on_reset_tables() -> None:
@@ -301,20 +378,14 @@ with st.sidebar:
             when = T("Загружен через окно, на диск не привязан")
         st.markdown(f'<div class="zg-side-note" style="margin-bottom:8px"><b style="color:#fff">{T("Файл")}:</b> {name}<br>{esc(when)}</div>',
                     unsafe_allow_html=True)
-        st.button(T("Обновить данные"), on_click=refresh_from_disk, width="stretch", key="refresh_btn",
-                  disabled=not st.session_state.get("source_path"),
-                  help=T("Заново читает файл с диска и пересчитывает все вкладки. Правки в таблицах «Данные» при этом сбрасываются."))
-    st.button(T("Сгенерировать демо-данные"), on_click=on_generate, width="stretch")
-    st.markdown(f'<div class="zg-side-note">{T("Создаст свежий пример компании: даты считаются от сегодняшнего дня.")}</div>',
-                unsafe_allow_html=True)
+        if st.session_state.get("source_path"):
+            st.button(T("Обновить данные"), on_click=refresh_from_disk, width="stretch", key="refresh_btn",
+                      help=T("Заново читает файл с диска и пересчитывает все разделы. Правки в таблицах «Данные» при этом сбрасываются."))
     st.markdown("---")
 
-    with st.expander(T("Открыть файл с диска")):
-        files = sorted(p.name for p in config.DATA_DIR.glob("*.xlsx") if not p.name.startswith("~$")) if config.DATA_DIR.exists() else []
-        st.selectbox(T("Файл из папки data"), [""] + files, key="disk_pick", on_change=on_pick_disk_file,
-                     format_func=lambda v: T("— выберите —") if not v else v)
-        st.text_input(T("Или путь к файлу"), key="disk_path", on_change=on_open_path, placeholder=r"D:\...\file.xlsx",
-                      help=T("Нажмите Enter. Такой файл обновляется сам, когда вы сохраняете его в Excel."))
+    files = sorted(p.name for p in config.DATA_DIR.glob("*.xlsx") if not p.name.startswith("~$")) if config.DATA_DIR.exists() else []
+    st.selectbox(T("Готовый пример"), files, index=None, placeholder=T("Выберите пример"), key="disk_pick", on_change=on_pick_disk_file,
+                 help=T("Примеры из папки data. Такой файл обновляется сам, когда вы сохраняете его в Excel."))
 
     upload = st.file_uploader(T("Или загрузите свой Excel"), type=["xlsx"], key=f"upload_{st.session_state.get('upload_k', 0)}",
                               help=T("Листы: invoices, expenses, balance — как в демо-файле."))
@@ -347,7 +418,7 @@ styles.header(config.COMPANY_NAME)
 
 if data is None:
     st.markdown(f'<div class="zg-card"><h4>{T("Данных пока нет")}</h4><div class="zg-sub">'
-                f'{T("Нажмите «Сгенерировать демо-данные» слева или загрузите свой Excel — и мы покажем, в какую неделю может не хватить денег.")}'
+                f'{T("Выберите готовый пример слева или загрузите свой Excel — и мы покажем, в какую неделю может не хватить денег.")}'
                 f'</div></div>', unsafe_allow_html=True)
     st.stop()
 
@@ -413,16 +484,29 @@ def _num_col(label: str, **kw):
 
 # ------------------------------------------------------------ вкладки
 
-tab_over, tab_debt, tab_exp, tab_what, tab_chat, tab_data = st.tabs(
-    [T("Обзор"), T("Должники"), T("Расходы"), T("Что если"), T("Спроси финдиректора"), T("Данные")])
+PAGES = ("over", "debt", "exp", "what", "chat", "data")
+page_names = {"over": T("Обзор"), "debt": T("Должники"), "exp": T("Расходы"), "what": T("Что если"),
+              "chat": T("Спроси финдиректора"), "data": T("Данные")}
+if st.session_state.get("page") not in PAGES:
+    st.session_state["page"] = "over"
+page = st.radio(T("Раздел"), PAGES, format_func=page_names.get, key="page", horizontal=True, label_visibility="collapsed")
 
-# ---- Данные (рисуем ПЕРВОЙ: правки в таблицах сразу меняют данные для всех остальных вкладок)
-with tab_data:
+# ---- Данные (рисуем ПЕРВЫМИ: правки в таблицах сразу меняют данные для всех остальных разделов)
+if page == "data":
+    if st.session_state.get("_last_page") != "data" and st.session_state.get("edited"):
+        # вернулись на этот раздел: показываем таблицы вместе с правками, сделанными раньше
+        st.session_state["tables"] = datastore.copy_tables(st.session_state["edited"])
+        st.session_state["ed_gen"] = st.session_state.get("ed_gen", 0) + 1
     st.markdown("#### " + T("Данные: правьте прямо здесь"))
-    st.caption(T("Любая правка сразу пересчитывает все вкладки. Строки можно добавлять и удалять. "
-                 "Даты — в формате 25.12.2026, суммы — числами. Категории: {cats}.",
+    st.caption(T("Любая правка сразу пересчитывает все разделы. Даты — в формате 25.12.2026, суммы — числами. Категории: {cats}.",
                  cats=", ".join(T(c) for c in config.EXPENSE_CATEGORIES)))
+    st.caption(T("Как удалить: отметьте галочкой «Удалить» нужные строки и нажмите «Удалить отмеченные». "
+                 "Как добавить: форма «Добавить…» под таблицей или пустая строка в самом низу таблицы."))
+    if st.session_state.get("data_msg"):
+        kind, msg = st.session_state.pop("data_msg")
+        (st.error if kind == "error" else st.success)(msg)
     base, gen = st.session_state["tables"], st.session_state["ed_gen"]
+    DEL = "_del"
     cfg = {
         "invoices": {
             "Номер": st.column_config.TextColumn(T("Номер счёта")),
@@ -449,15 +533,71 @@ with tab_data:
             "Дата": st.column_config.DateColumn(T("Дата"), format="DD.MM.YYYY"),
         },
     }
-    hide = {"invoices": ["Номер", "Клиент", "Дата отгрузки", "Сумма", "Отсрочка, дней", "Дата оплаты"]}
-    titles = {"invoices": T("Счета клиентам (invoices)"), "expenses": T("Расходы (expenses)"), "balance": T("Остатки денег (balance)")}
+    for _sheet in cfg:
+        cfg[_sheet][DEL] = st.column_config.CheckboxColumn(T("Удалить"), default=False, width="small")
+    order = {"invoices": [DEL, "Номер", "Клиент", "Дата отгрузки", "Сумма", "Отсрочка, дней", "Дата оплаты"]}
+    titles = {"invoices": T("Счета клиентам"), "expenses": T("Расходы и платежи"), "balance": T("Остатки денег")}
+    hints = {"invoices": T("Счета идут подряд по клиентам. Оставьте «Дату оплаты» пустой, если клиент ещё должен: это и есть должник."),
+             "expenses": T("Оплаченные и запланированные платежи. Запланированные влияют на прогноз."),
+             "balance": T("Сколько денег на счетах и на какую дату. От этой даты строится прогноз.")}
+
+    def _editor(sheet: str, height: int):
+        view = base[sheet].copy()
+        view.insert(0, DEL, False)
+        raw = st.data_editor(view, key=f"ed_{sheet}_{gen}", num_rows="dynamic", hide_index=True, width="stretch",
+                             height=height, column_config=cfg[sheet], column_order=order.get(sheet))
+        marks = raw[DEL].fillna(False).astype(bool).tolist()
+        st.session_state.setdefault("_marks", {})[sheet] = marks
+        clean = raw.drop(columns=DEL).reset_index(drop=True)
+        n = sum(marks)
+        st.button(T("Удалить отмеченные ({n})", n=n), key=f"delmark_{sheet}", on_click=on_delete_marked, args=(sheet,),
+                  disabled=n == 0)
+        return clean
+
+    cur_inv = (st.session_state.get("edited") or base)["invoices"]
+    n_clients = int(cur_inv["Клиент"].dropna().astype(str).str.strip().nunique())
     edited = {}
-    for sheet in datastore.SHEETS:
-        st.markdown("**" + titles[sheet] + "**")
-        view = base[sheet]
-        edited[sheet] = st.data_editor(view, key=f"ed_{sheet}_{gen}", num_rows="dynamic", hide_index=True, width="stretch",
-                                       height=330 if sheet != "balance" else 180, column_config=cfg[sheet],
-                                       column_order=hide.get(sheet))
+    st.markdown("**" + titles["invoices"] + "**")
+    st.caption(hints["invoices"] + " " + T("Клиентов: {c}, счетов: {n}.", c=n_clients, n=len(cur_inv)))
+    edited["invoices"] = _editor("invoices", 420)
+    f1, f2 = st.columns(2)
+    with f1.expander(T("Добавить счёт клиенту")):
+        with st.form("add_invoice_form", border=False):
+            known = sorted(cur_inv["Клиент"].dropna().astype(str).str.strip().unique(), key=str.lower)
+            st.selectbox(T("Клиент"), [NEW_CLIENT] + known, key="add_client",
+                         format_func=lambda v: T("— новый клиент —") if v == NEW_CLIENT else v)
+            st.text_input(T("Название нового клиента"), key="add_client_new", placeholder=T("Нужно только для нового клиента"))
+            a1, a2 = st.columns(2)
+            a1.date_input(T("Дата отгрузки"), value=st.session_state["data"]["today"].date(), key="add_date", format="DD.MM.YYYY")
+            a2.number_input(T("Отсрочка, дней"), min_value=0, max_value=365, value=14, step=1, key="add_days")
+            st.number_input(T("Сумма, сум"), min_value=0, step=1_000_000, value=None, key="add_sum", placeholder=T("Например, 25000000"))
+            p1, p2 = st.columns(2)
+            p1.checkbox(T("Уже оплачен"), key="add_paid")
+            p2.date_input(T("Дата оплаты"), value=st.session_state["data"]["today"].date(), key="add_paid_date", format="DD.MM.YYYY")
+            st.form_submit_button(T("Добавить счёт"), on_click=on_add_invoice, width="stretch")
+    with f2.expander(T("Удалить клиента целиком")):
+        st.selectbox(T("Клиент"), known, index=None, placeholder=T("Выберите клиента"), key="del_client")
+        st.button(T("Удалить все его счета"), key="del_client_btn", on_click=on_delete_client, width="stretch",
+                  disabled=not st.session_state.get("del_client"))
+
+    st.markdown("**" + titles["expenses"] + "**")
+    st.caption(hints["expenses"])
+    edited["expenses"] = _editor("expenses", 330)
+    with st.expander(T("Добавить платёж")):
+        with st.form("add_expense_form", border=False):
+            e1, e2 = st.columns(2)
+            e1.date_input(T("Дата"), value=st.session_state["data"]["today"].date(), key="add_exp_date", format="DD.MM.YYYY")
+            e2.selectbox(T("Категория"), list(config.EXPENSE_CATEGORIES), key="add_exp_cat", format_func=T)
+            e3, e4 = st.columns(2)
+            e3.text_input(T("Кому"), key="add_exp_who")
+            e4.text_input(T("За что"), key="add_exp_what")
+            st.number_input(T("Сумма, сум"), min_value=0, step=1_000_000, value=None, key="add_exp_sum", placeholder=T("Например, 25000000"))
+            st.form_submit_button(T("Добавить платёж"), on_click=on_add_expense, width="stretch")
+
+    st.markdown("**" + titles["balance"] + "**")
+    st.caption(hints["balance"])
+    edited["balance"] = _editor("balance", 190)
+
     sig = datastore.signature(edited)
     if st.session_state.get("tables_sig") is None:               # первый показ: запоминаем «как есть»
         st.session_state["tables_sig"], st.session_state["edited"] = sig, edited
@@ -475,7 +615,7 @@ with tab_data:
         st.warning(T("Таблица пока неполная или с ошибкой: {err} Пока считаем по последним корректным данным.", err=st.session_state["edit_err"]))
     else:
         changed_now = st.session_state["tables_sig"] != datastore.signature(st.session_state["orig_tables"])
-        st.caption(T("Данные изменены — все вкладки пересчитаны.") if changed_now else T("Данные как в исходном файле."))
+        st.caption(T("Данные изменены — все разделы пересчитаны.") if changed_now else T("Данные как в исходном файле."))
     b1, b2 = st.columns(2)
     b1.button(T("Вернуть исходные данные"), on_click=on_reset_tables, width="stretch", key="reset_tables")
     export_src = st.session_state.get("edited") or base
@@ -498,7 +638,7 @@ data = st.session_state["data"]            # после правок это уж
 sanitize_whatif(data)
 
 # ---- Обзор
-with tab_over:
+if page == "over":
     m = finance.metrics(data)
     # светофор риска — по выбранному ниже сценарию (значение берём из прошлого запуска, чтобы показать его сверху)
     risk = finance.risk_level(finance.build_forecast(data, st.session_state.get("view", "realistic")))
@@ -567,7 +707,7 @@ with tab_over:
                       unsafe_allow_html=True)
 
 # ---- Должники
-with tab_debt:
+if page == "debt":
     aging = finance.aging_report(data)
     st.markdown("#### " + T("Возрастной анализ дебиторки"))
     st.caption(T("Сколько клиенты должны и насколько давно просрочили оплату (дни просрочки)."))
@@ -625,7 +765,7 @@ with tab_debt:
                 h2.button(T("Скрыть"), key=f"hide_{i}", on_click=on_hide_reminder, width="stretch")
 
 # ---- Расходы
-with tab_exp:
+if page == "exp":
     fc_real = finance.build_forecast(data, "realistic")
     st.markdown("#### " + T("Платежи по категориям и неделям"))
     st.plotly_chart(charts.expenses_chart(fc_real), use_container_width=True, config={"displayModeBar": False, "scrollZoom": False})
@@ -641,7 +781,7 @@ with tab_exp:
         st.dataframe(styled(view_pay, money_cols=[c_sum]), hide_index=True, width="stretch")
 
 # ---- Что если
-with tab_what:
+if page == "what":
     st.markdown("#### " + T("Что если поменять ситуацию"))
     st.caption(T("Меняйте параметры — прогноз пересчитается сразу. Сценарии можно сочетать. Считаем по реалистичному сценарию."))
     levers = get_levers(data)
@@ -733,7 +873,7 @@ with tab_what:
                         config={"displayModeBar": False, "scrollZoom": False})
 
 # ---- Спроси финдиректора
-with tab_chat:
+if page == "chat":
     st.markdown("#### " + T("Спросите финдиректора"))
     st.caption(T("Задайте вопрос о разрыве, должниках или платежах — ответ считается по вашим данным."))
     chat = st.session_state.setdefault("chat", [])
@@ -768,4 +908,6 @@ with tab_chat:
             st.button(T("Очистить чат"), key="chat_clear", on_click=lambda: st.session_state.update(chat=[]))
 
 # запоминаем выбор пользователя — на случай смены языка (см. вверху файла)
-st.session_state["_kept"] = {k: st.session_state[k] for k in KEEP_KEYS if k in st.session_state}
+st.session_state["_kept"] = {**(st.session_state.get("_kept") or {}),
+                             **{k: st.session_state[k] for k in KEEP_KEYS if k in st.session_state}}
+st.session_state["_last_page"] = page

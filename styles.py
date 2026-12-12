@@ -122,6 +122,16 @@ header[data-testid="stHeader"] {{ background: transparent; height: 2.6rem; }}
 .stTabs [aria-selected="true"] {{ color: {NAVY}; }}
 .stTabs [data-baseweb="tab-highlight"] {{ background-color: {TEAL}; height: 3px; }}
 
+/* разделы (вместо st.tabs: выбранный раздел не сбрасывается при смене языка и нажатии кнопок) */
+.st-key-page [role="radiogroup"] {{ gap: 6px; border-bottom: 1px solid #E2E8F0; flex-wrap: wrap; row-gap: 0; }}
+.st-key-page [role="radiogroup"] > label {{ height: 44px; padding: 0 18px; margin: 0; align-items: center; cursor: pointer;
+    border-bottom: 3px solid transparent; border-radius: 10px 10px 0 0; }}
+.st-key-page [role="radiogroup"] > label > div:first-child {{ display: none; }}
+.st-key-page [role="radiogroup"] > label p {{ font-family: 'Manrope', sans-serif; font-weight: 700; color: {MUTED}; font-size: 1rem; }}
+.st-key-page [role="radiogroup"] > label:hover p {{ color: {NAVY}; }}
+.st-key-page [role="radiogroup"] > label:has(input:checked) {{ border-bottom-color: {TEAL}; }}
+.st-key-page [role="radiogroup"] > label:has(input:checked) p {{ color: {NAVY}; }}
+
 /* кнопки */
 .stButton > button, .stDownloadButton > button {{ border-radius: 10px; font-weight: 600;
     border: 1px solid #CBD5E1; background: #fff; color: {NAVY}; transition: all .15s; }}

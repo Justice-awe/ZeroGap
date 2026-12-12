@@ -67,6 +67,16 @@ def build_data(tables: dict) -> "tuple[Optional[dict], Optional[str]]":
     return data, None
 
 
+def sort_invoices(df: pd.DataFrame) -> pd.DataFrame:
+    """Счета подряд по клиентам (а внутри клиента — по дате отгрузки), чтобы клиенты не были вперемешку."""
+    try:
+        out = df.assign(_k=df["Клиент"].astype(str).str.strip().str.lower())
+        out = out.sort_values(["_k", "Дата отгрузки"], kind="stable", na_position="last")
+        return out.drop(columns="_k").reset_index(drop=True)
+    except Exception:
+        return df
+
+
 def copy_tables(tables: dict) -> dict:
     return {k: v.copy(deep=True) for k, v in tables.items()}
 
