@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Окружения и секреты
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Временные и проверочные файлы
+report_check.*
+ZeroGap_report_*.docx
+ZeroGap_report_*.txt
+*.tmp
+*.log
+~$*
+.~lock.*
+.DS_Store
+Thumbs.db
+
+# IDE и служебные файлы Claude Code
+.vscode/
+.idea/
+.claude/scheduled_tasks.lock
+.claude/settings.local.json
+
+# Данные: в репозитории только демо и пример
+!data/demo_company.xlsx
+!data/ZeroGap_Silk_Road_Foods.xlsx
+!data/ZeroGap_пример.xlsx
